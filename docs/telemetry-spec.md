@@ -107,7 +107,8 @@ process-local credential cache. App secret rotation is picked up after the
 cache TTL (default 5 minutes). On a cache miss, ppstat starts a background
 lookup and returns `503 auth_unavailable` with `Retry-After`. The signed
 `txTime` is the token expiration, expressed as hexadecimal Unix seconds.
-`PPSTAT_STATIC_APP_ID/SECRET` exists only for local development and tests.
+`static_app_id` and `PPSTAT_STATIC_APP_SECRET` are used for local development
+and tests.
 
 ## 5. Event catalogue v1
 
@@ -192,7 +193,7 @@ type instead.
 - unique `(event_id)` with byte-for-byte comparison for idempotency
 - indexes on `(app_id, occurred_at)`, `(event_type, occurred_at)`, `occurred_at`, `session_id`
 - `properties` stored as MySQL `JSON`
-- raw events pruned after `PPSTAT_RETENTION_DAYS` (default 30)
+- raw events pruned after `retention_days` (default 30)
 - aggregates/materialized views are a later phase; do not make the ingest path
   do analytical aggregation
 
@@ -229,3 +230,6 @@ For a useful v1 dashboard, ingest at least:
 Suggested derived metrics: startup P50/P95, rebuffer rate, average session
 duration, ABR switch rate, audio-only rate, TCP-vs-UDP share, P2P share, and
 error/stop-reason breakdown.
+
+The [hourly QoE report](../reports/qoe_hourly.sql) reads v1 events by app and
+UTC time window and groups playback measurements by hour, stream, and path.

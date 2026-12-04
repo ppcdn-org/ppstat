@@ -1,0 +1,6 @@
+.git
+bin/*
+!bin/conf/
+.env
+**/.env
+dist/

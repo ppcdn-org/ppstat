@@ -5,15 +5,19 @@ services:
     environment:
       MYSQL_DATABASE: ppstat
       MYSQL_USER: ppstat
-      MYSQL_PASSWORD: change-me
-      MYSQL_ROOT_PASSWORD: change-root-me
+      MYSQL_PASSWORD: ${PPSTAT_MYSQL_PASSWORD:?Set PPSTAT_MYSQL_PASSWORD in bin/.env}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in bin/.env}
     command:
       - --character-set-server=utf8mb4
       - --collation-server=utf8mb4_0900_ai_ci
     volumes:
       - ppstat-mysql:/var/lib/mysql
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-pchange-root-me"]
+      test:
+        - CMD-SHELL
+        - >-
+          MYSQL_PWD="$${MYSQL_PASSWORD}" mysql --protocol=tcp -h 127.0.0.1
+          -u "$${MYSQL_USER}" -e 'SELECT 1'
       interval: 5s
       timeout: 3s
       retries: 20
@@ -24,7 +28,11 @@ services:
     depends_on:
       mysql:
         condition: service_healthy
-    env_file: .env
+    environment:
+      APP_ENV: ${APP_ENV:-compose}
+      PPSTAT_MYSQL_PASSWORD: ${PPSTAT_MYSQL_PASSWORD:?Set PPSTAT_MYSQL_PASSWORD in bin/.env}
+      PPCENTER_MYSQL_PASSWORD: ${PPCENTER_MYSQL_PASSWORD:-}
+      PPSTAT_STATIC_APP_SECRET: ${PPSTAT_STATIC_APP_SECRET:-}
     ports:
       - "8090:8090"
 

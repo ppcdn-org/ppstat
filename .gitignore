@@ -34,7 +34,8 @@ go.work.sum
 # .vscode/
 
 # ppstat build outputs
-bin/
+/bin/*
+!/bin/conf/
 dist/
 ppstat
 ppstat.exe

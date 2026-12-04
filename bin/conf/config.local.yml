@@ -1,0 +1,16 @@
+listen: :8090
+mysql_dsn: ppstat@tcp(127.0.0.1:4306)/ppstat?charset=utf8mb4&parseTime=true
+credential_cache_ttl: 5m
+queue_size: 200000
+workers: 4
+batch_size: 200
+flush_interval: 200ms
+retention_days: 30
+retention_interval: 1h
+max_body_bytes: 1048576
+cors_origins:
+    - https://pplayer.pp-cdn.org
+trust_proxy: false
+
+# ppcenter_mysql_dsn: ppcenter_ro@tcp(ppcenter-db:3306)/ppcdn?charset=utf8mb4&parseTime=true
+static_app_id: ppstat-dev

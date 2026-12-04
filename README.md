@@ -26,22 +26,29 @@ pplayer --POST /v1/telemetry/events--> ppstat --bounded channel--> batch workers
 
 ### Local, static dev credential
 
+Create `bin/.env` from the template if it does not exist. Set
+`PPSTAT_MYSQL_PASSWORD` and `PPSTAT_STATIC_APP_SECRET` there. Set
+`mysql_dsn` and `static_app_id` in [config.local.yml](bin/conf/config.local.yml).
+
 ```bash
-cp .env.example .env
-# For a quick local run, replace PPCENTER_MYSQL_DSN with:
-# PPSTAT_STATIC_APP_ID=keyc0c021b8ef993bcc
-# PPSTAT_STATIC_APP_SECRET=your-app-secret
-# PPSTAT_MYSQL_DSN=root:change-root-me@tcp(127.0.0.1:3306)/ppstat?parseTime=true&loc=UTC
+mkdir -p bin
+test -e bin/.env || cp .env.example bin/.env
+# Set the database credentials and static app settings before running.
 go run .
 ```
 
-`PPSTAT_STATIC_APP_ID` / `PPSTAT_STATIC_APP_SECRET` are development-only. Production should use `PPCENTER_MYSQL_DSN` with a read-only account.
+Use the static app credential for development. For production, set
+`ppcenter_mysql_dsn` in YAML and `PPCENTER_MYSQL_PASSWORD` in the environment
+for a read-only ppcenter account.
 
 ### Docker Compose
 
+Set `APP_ENV=compose`, `PPSTAT_MYSQL_PASSWORD`, `MYSQL_ROOT_PASSWORD`, and
+`PPSTAT_STATIC_APP_SECRET` in `bin/.env`. The Compose profile uses
+`static_app_id: ppstat-dev`.
+
 ```bash
-cp .env.example .env
-docker compose up -d --build
+docker compose --env-file bin/.env up -d --build
 curl http://127.0.0.1:8090/healthz
 ```
 
@@ -49,22 +56,34 @@ The service creates the current `telemetry_events` schema automatically on a fre
 
 ## Configuration
 
-| Env | Default | Purpose |
+The repository keeps profiles at `bin/conf/config.{APP_ENV}.yml`. Start
+from the repository root with `go run .`, or place the compiled executable in
+`bin/` beside `conf/` and `.env`. `APP_ENV` defaults to `local`.
+For environment variables, the process environment takes precedence over
+`bin/.env`, which takes precedence over a root `.env` file.
+
+Write passwordless DSNs in YAML using the format
+`user@tcp(host:port)/database?parseTime=true`. Set the database passwords
+in `PPSTAT_MYSQL_PASSWORD` and `PPCENTER_MYSQL_PASSWORD`. Existing deployments
+may supply complete `PPSTAT_MYSQL_DSN` and `PPCENTER_MYSQL_DSN` values through
+the process environment or dotenv as overrides during migration.
+
+| YAML key | Default | Purpose |
 | --- | --- | --- |
-| `PPSTAT_LISTEN` | `:8090` | HTTP listen address |
-| `PPSTAT_MYSQL_DSN` | required | ppstat event database |
-| `PPCENTER_MYSQL_DSN` | — | read-only ppcenter DB used for viewer-token auth |
-| `PPSTAT_STATIC_APP_ID` / `PPSTAT_STATIC_APP_SECRET` | — | local-dev auth fallback |
-| `PPSTAT_CREDENTIAL_CACHE_TTL` | `5m` | app credential cache |
-| `PPSTAT_QUEUE_SIZE` | `200000` | bounded in-memory queue |
-| `PPSTAT_WORKERS` | `4` | concurrent batch writers |
-| `PPSTAT_BATCH_SIZE` | `200` | rows per insert |
-| `PPSTAT_FLUSH_INTERVAL` | `200ms` | max batch wait |
-| `PPSTAT_RETENTION_DAYS` | `30` | raw event retention |
-| `PPSTAT_RETENTION_INTERVAL` | `1h` | retention scan interval |
-| `PPSTAT_MAX_BODY_BYTES` | `1048576` | request body limit |
-| `PPSTAT_CORS_ORIGINS` | `https://pplayer.pp-cdn.org` | comma-separated origins, `*` for dev |
-| `PPSTAT_TRUST_PROXY` | `false` | trust `X-Forwarded-For` from a known proxy |
+| `listen` | `:8090` | HTTP listen address |
+| `mysql_dsn` | required | ppstat event database |
+| `ppcenter_mysql_dsn` | — | read-only ppcenter DB for viewer-token auth |
+| `static_app_id` | — | local development app ID |
+| `credential_cache_ttl` | `5m` | app credential cache |
+| `queue_size` | `200000` | bounded in-memory queue |
+| `workers` | `4` | concurrent batch writers |
+| `batch_size` | `200` | rows per insert |
+| `flush_interval` | `200ms` | max batch wait |
+| `retention_days` | `30` | raw event retention |
+| `retention_interval` | `1h` | retention scan interval |
+| `max_body_bytes` | `1048576` | request body limit |
+| `cors_origins` | `["https://pplayer.pp-cdn.org"]` | allowed origins, `["*"]` for dev |
+| `trust_proxy` | `false` | trust `X-Forwarded-For` from a known proxy |
 
 ## API
 
@@ -128,7 +147,33 @@ window.pplayer.config = {
 
 ## Operational notes
 
-- Use at least a MySQL 8 primary with InnoDB; point `PPCENTER_MYSQL_DSN` at a read replica.
+### Hourly playback quality
+
+[qoe_hourly.sql](reports/qoe_hourly.sql) reads schema v1 events for one app and
+groups them by UTC hour, stream and path. Use a MySQL account with `SELECT`
+access to `telemetry_events`. Run the report on a read replica if available.
+
+```sql
+SET @qoe_app_id = 'app1';
+SET @qoe_from_utc = '2026-12-03 10:00:00';
+SET @qoe_to_utc = '2026-12-03 13:00:00';
+SOURCE reports/qoe_hourly.sql
+```
+
+The time range includes the start and excludes the end. Schedule closed UTC
+hours and rerun recent hours to account for delayed uploads. Buckets use
+`occurred_at`, and a playback session may contribute to more than one bucket
+or path. Counters describe events and ICE observations. For a TCP share, divide
+TCP observations by TCP plus UDP observations when that denominator is positive.
+Startup P50/P95 use nearest-rank percentiles over nonnegative JSON numbers;
+`startup_samples` counts eligible samples. A rebuffer event with missing or
+invalid duration still increments the event count. Its duration is excluded
+from the total. The report emits `NULL` when a bucket has rebuffer events but
+none supplies a valid duration.
+
+### Service operation
+
+- Use at least a MySQL 8 primary with InnoDB and point `ppcenter_mysql_dsn` at a read replica.
 - The ppcenter auth account only needs `SELECT` on `user_apps`:
 
   ```sql
