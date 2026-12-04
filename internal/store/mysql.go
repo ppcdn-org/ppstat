@@ -15,7 +15,7 @@ import (
 const createTableSQL = `
 CREATE TABLE IF NOT EXISTS telemetry_events (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-  event_id VARCHAR(64) NOT NULL,
+  event_id VARBINARY(256) NOT NULL,
   event_type VARCHAR(64) NOT NULL,
   schema_version INT NOT NULL DEFAULT 1,
   app_id VARCHAR(128) NOT NULL,
@@ -63,15 +63,14 @@ func (s *Store) EnsureSchema(ctx context.Context) error {
 
 const insertColumns = `(event_id,event_type,schema_version,app_id,stream_name,session_id,client_id,path,occurred_at,received_at,user_agent,ip,properties)`
 
-// InsertBatch is a single multi-row INSERT IGNORE. The unique event_id index
-// makes retries idempotent; one bad batch can never create duplicate history.
-func (s *Store) InsertBatch(ctx context.Context, events []model.Event) error {
+// InsertBatch leaves an existing event unchanged and propagates other errors.
+func (s *Store) InsertBatch(ctx context.Context, events []model.Event) (int64, error) {
 	if len(events) == 0 {
-		return nil
+		return 0, nil
 	}
 	var b strings.Builder
 	b.Grow(len(events) * 64)
-	b.WriteString("INSERT IGNORE INTO telemetry_events ")
+	b.WriteString("INSERT INTO telemetry_events ")
 	b.WriteString(insertColumns)
 	b.WriteString(" VALUES ")
 	args := make([]any, 0, len(events)*13)
@@ -96,8 +95,12 @@ func (s *Store) InsertBatch(ctx context.Context, events []model.Event) error {
 			event.Properties,
 		)
 	}
-	_, err := s.db.ExecContext(ctx, b.String(), args...)
-	return err
+	b.WriteString(" ON DUPLICATE KEY UPDATE event_id = event_id")
+	result, err := s.db.ExecContext(ctx, b.String(), args...)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 // DeleteOlderThan prunes in bounded chunks so a large backlog cannot hold one

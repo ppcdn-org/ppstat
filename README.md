@@ -12,12 +12,12 @@ The full event contract lives in [docs/telemetry-spec.md](docs/telemetry-spec.md
 
 ```text
 pplayer --POST /v1/telemetry/events--> ppstat --bounded channel--> batch workers --> MySQL 8
-          (viewer token auth)              (no DB on request path)      (INSERT IGNORE)
+          (viewer token auth)              (no DB on request path)      (dedupe by event ID)
 ```
 
 - Request path: validate JSON, verify the viewer token, enqueue, return `202 Accepted`
-- Credential cache: app secrets are read from a read-only ppcenter MySQL connection and cached (default 5m)
-- Idempotency: `event_id` has a unique index; retried batches use `INSERT IGNORE`
+- Credential cache: background lookups read app credentials from ppcenter MySQL (default TTL 5m). A cold cache returns `503 auth_unavailable` with `Retry-After`.
+- Idempotency: the unique `event_id` index compares IDs byte for byte. Retrying a batch leaves rows with existing IDs unchanged.
 - Backpressure: bounded queue; full queue returns `503` with `Retry-After`
 - Retention: raw events are pruned after 30 days by a background job
 - No playback/control-plane database writes in the request path
@@ -45,7 +45,7 @@ docker compose up -d --build
 curl http://127.0.0.1:8090/healthz
 ```
 
-The service creates `telemetry_events` automatically; the migration is also committed in `migrations/001_telemetry_events.sql`.
+The service creates the current `telemetry_events` schema automatically on a fresh database. For an existing database with the original schema, apply [002_binary_event_ids.sql](migrations/002_binary_event_ids.sql) before deploying this release.
 
 ## Configuration
 
@@ -98,7 +98,7 @@ Auth uses the same short-lived viewer token pplayer already carries (`appId`, `s
 - Queue full: `503 {"status":"queue_full","accepted":N}` with `Retry-After: 1`
 - Bad token: `401 invalid_credentials`
 - Bad shape: `400 invalid_request`
-- Auth store unavailable: `503 auth_unavailable`
+- Auth lookup pending or unavailable: `503 auth_unavailable` with `Retry-After: 1`
 
 ### `GET /healthz` / `GET /readyz` / `GET /metrics`
 
@@ -124,7 +124,7 @@ window.pplayer.config = {
 };
 ```
 
-`?telemetry=0` disables uploads. The client batches every 5s / 20 events and uses `sendBeacon` on page unload; failed 5xx batches are requeued and deduplicated by `eventId`.
+`?telemetry=0` disables uploads. The client flushes after 5 seconds or 20 events and uses bounded `sendBeacon` requests on page unload. Network failures, `429` and `5xx` retry with backoff and reuse the original event IDs and session. A `401` discards the rejected batch and refreshes the token for future events in the active session.
 
 ## Operational notes
 

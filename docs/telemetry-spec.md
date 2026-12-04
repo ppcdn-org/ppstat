@@ -104,8 +104,10 @@ during migration.
 
 Production uses a read-only ppcenter MySQL connection (`user_apps`) with a
 process-local credential cache. App secret rotation is picked up after the
-cache TTL (default 5 minutes). `PPSTAT_STATIC_APP_ID/SECRET` exists only for
-local development and tests.
+cache TTL (default 5 minutes). On a cache miss, ppstat starts a background
+lookup and returns `503 auth_unavailable` with `Retry-After`. The signed
+`txTime` is the token expiration, expressed as hexadecimal Unix seconds.
+`PPSTAT_STATIC_APP_ID/SECRET` exists only for local development and tests.
 
 ## 5. Event catalogue v1
 
@@ -147,7 +149,8 @@ Emitted whenever ABR changes layer (including audio-only and recovery).
 
 ### `rebuffer`
 
-Emitted when a stall ends.
+Emitted when a stall ends. `count` is the session's running stall count.
+`durationMs` is the duration of the completed stall.
 
 ```json
 {"count":1,"durationMs":820,"path":"edge"}
@@ -186,7 +189,7 @@ type instead.
 
 `telemetry_events` is an independent table:
 
-- unique `(event_id)` for idempotency
+- unique `(event_id)` with byte-for-byte comparison for idempotency
 - indexes on `(app_id, occurred_at)`, `(event_type, occurred_at)`, `occurred_at`, `session_id`
 - `properties` stored as MySQL `JSON`
 - raw events pruned after `PPSTAT_RETENTION_DAYS` (default 30)

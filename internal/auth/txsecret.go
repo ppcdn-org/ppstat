@@ -17,28 +17,32 @@ func VerifyTxSecretKeys(activeKeyID, activeSecret string, previous map[string]st
 		activeKeyID = "default"
 	}
 	supplied = strings.TrimSpace(supplied)
-	secretForKeyID := func(keyID string) (string, bool) {
-		if normalizeTxSecretKeyID(activeKeyID) == keyID {
-			return activeSecret, true
+	secretForKeyID := func(keyID string) (string, string, bool) {
+		if active := normalizeTxSecretKeyID(activeKeyID); strings.EqualFold(active, keyID) {
+			return active, activeSecret, true
 		}
 		if secret, ok := previous[keyID]; ok {
-			return secret, true
+			return keyID, secret, true
 		}
-		return "", false
+		for previousID, secret := range previous {
+			if strings.EqualFold(previousID, keyID) {
+				return previousID, secret, true
+			}
+		}
+		return "", "", false
 	}
 
 	if strings.HasPrefix(strings.ToLower(supplied), "v1.") {
 		parts := strings.Split(supplied, ".")
 		if len(parts) == 3 {
-			keyID := strings.ToLower(parts[1])
-			secret, ok := secretForKeyID(keyID)
+			keyID, secret, ok := secretForKeyID(parts[1])
 			if !ok {
 				return false
 			}
 			return constantTimeEqualFold(genTxSecretV1WithKeyID(keyID, secret, streamID, txTime), supplied)
 		}
 		if len(parts) == 2 {
-			secret, ok := secretForKeyID("default")
+			_, secret, ok := secretForKeyID("default")
 			if !ok {
 				return false
 			}

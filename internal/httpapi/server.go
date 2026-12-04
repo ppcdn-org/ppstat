@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"ppstat/internal/auth"
 	"ppstat/internal/config"
@@ -21,10 +24,13 @@ import (
 
 const (
 	maxBatchEvents       = 100
+	maxRequestBody       = 1 << 20
 	maxEventProperties   = 16 * 1024
 	maxOccurredSkewAhead = 5 * time.Minute
 	maxOccurredSkewBack  = 7 * 24 * time.Hour
 )
+
+var eventTypePattern = regexp.MustCompile(`^[a-z][a-z0-9]*(_[a-z0-9]+)*$`)
 
 type Server struct {
 	cfg      config.Config
@@ -78,30 +84,30 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxBodyBytes)
+	limit := s.cfg.MaxBodyBytes
+	if limit <= 0 || limit > maxRequestBody {
+		limit = maxRequestBody
+	}
+	receivedAt := time.Now().UTC()
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	var batch telemetryBatch
-	if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
+	decoder := json.NewDecoder(r.Body)
+	if err := decoder.Decode(&batch); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid request")
+		return
+	}
+	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid request")
 		return
 	}
 	batch.AppID = strings.TrimSpace(batch.AppID)
 	batch.StreamName = strings.TrimSpace(batch.StreamName)
 	if batch.AppID == "" || batch.StreamName == "" ||
+		utf8.RuneCountInString(batch.AppID) > 128 || utf8.RuneCountInString(batch.StreamName) > 128 ||
 		len(batch.Events) == 0 || len(batch.Events) > maxBatchEvents {
-		writeError(w, http.StatusBadRequest, "invalid_request", "appId, streamName and 1..100 events are required")
+		writeError(w, http.StatusBadRequest, "invalid_request", "appId and streamName must be 1..128 characters and 1..100 events are required")
 		return
 	}
-	if err := s.verifier.Verify(r.Context(), batch.AppID, batch.StreamName, batch.TxTime, batch.TxSecret); err != nil {
-		if errors.Is(err, auth.ErrUnauthorized) {
-			writeError(w, http.StatusUnauthorized, "invalid_credentials", "invalid credentials")
-			return
-		}
-		s.log.Error("credential verification failed", "appId", batch.AppID, "error", err)
-		writeError(w, http.StatusServiceUnavailable, "auth_unavailable", "credential store is unavailable")
-		return
-	}
-
-	now := time.Now().UTC()
 	sessionID := clip(batch.SessionID, 64)
 	if sessionID == "" {
 		sessionID = clip(batch.ClientID, 64)
@@ -115,10 +121,11 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 
 	events := make([]model.Event, 0, len(batch.Events))
 	for _, event := range batch.Events {
-		eventID := clip(strings.TrimSpace(event.EventID), 64)
-		eventType := clip(strings.TrimSpace(event.EventType), 64)
-		if eventID == "" || eventType == "" {
-			writeError(w, http.StatusBadRequest, "invalid_request", "each event needs eventId and eventType")
+		eventID := event.EventID
+		eventType := event.EventType
+		if strings.TrimSpace(eventID) == "" || utf8.RuneCountInString(eventID) > 64 ||
+			len(eventType) > 64 || !eventTypePattern.MatchString(eventType) {
+			writeError(w, http.StatusBadRequest, "invalid_request", "eventId and lower_snake_case eventType must be 1..64 characters")
 			return
 		}
 		props := strings.TrimSpace(string(event.Properties))
@@ -130,14 +137,18 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		schemaVersion := event.SchemaVersion
+		if schemaVersion > 1<<31-1 {
+			writeError(w, http.StatusBadRequest, "invalid_request", "schemaVersion exceeds the supported integer range")
+			return
+		}
 		if schemaVersion <= 0 {
 			schemaVersion = 1
 		}
 		occurredAt := event.OccurredAt
 		if occurredAt.IsZero() ||
-			occurredAt.After(now.Add(maxOccurredSkewAhead)) ||
-			occurredAt.Before(now.Add(-maxOccurredSkewBack)) {
-			occurredAt = now
+			occurredAt.After(receivedAt.Add(maxOccurredSkewAhead)) ||
+			occurredAt.Before(receivedAt.Add(-maxOccurredSkewBack)) {
+			occurredAt = receivedAt
 		}
 		events = append(events, model.Event{
 			EventID:       eventID,
@@ -149,11 +160,24 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 			ClientID:      clientID,
 			Path:          clip(strings.ToLower(strings.TrimSpace(event.Path)), 16),
 			OccurredAt:    occurredAt.UTC(),
-			ReceivedAt:    now,
+			ReceivedAt:    receivedAt,
 			UserAgent:     userAgent,
 			IP:            ip,
 			Properties:    props,
 		})
+	}
+
+	if err := s.verifier.Verify(r.Context(), batch.AppID, batch.StreamName, batch.TxTime, batch.TxSecret); err != nil {
+		if errors.Is(err, auth.ErrUnauthorized) {
+			writeError(w, http.StatusUnauthorized, "invalid_credentials", "invalid credentials")
+			return
+		}
+		if !errors.Is(err, auth.ErrUnavailable) {
+			s.log.Error("credential verification failed", "appId", batch.AppID, "error", err)
+		}
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusServiceUnavailable, "auth_unavailable", "credential store is unavailable")
+		return
 	}
 
 	s.pool.Metrics().Received.Add(uint64(len(events)))
@@ -231,6 +255,7 @@ func (s *Server) cors(next http.Handler) http.Handler {
 			w.Header().Add("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+			w.Header().Set("Access-Control-Expose-Headers", "Retry-After")
 			w.Header().Set("Access-Control-Max-Age", strconv.Itoa(86400))
 		}
 		next.ServeHTTP(w, r)
@@ -260,8 +285,11 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 }
 
 func clip(value string, max int) string {
-	if len(value) <= max {
-		return value
+	for index := range value {
+		if max == 0 {
+			return value[:index]
+		}
+		max--
 	}
-	return value[:max]
+	return value
 }

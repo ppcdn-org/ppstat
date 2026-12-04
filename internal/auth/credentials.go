@@ -5,12 +5,19 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
 var ErrUnauthorized = errors.New("invalid credentials")
+var ErrUnavailable = errors.New("credentials unavailable")
+
+const (
+	maxConcurrentLookups = 8
+	maxCacheEntries      = 4096
+)
 
 type Credential struct {
 	AppID    string
@@ -48,31 +55,41 @@ type cacheEntry struct {
 	expiresAt  time.Time
 }
 
-// Verifier resolves app credentials and verifies pplayer's viewer token. The
-// cache is what keeps auth off the MySQL path for the overwhelming majority of
-// batches; a rotation is visible within CredentialCacheTTL.
+// Verifier checks viewer tokens using cached app credentials. Cache misses
+// schedule a bounded background lookup and ask the caller to retry.
 type Verifier struct {
 	source Source
 	ttl    time.Duration
 
-	mu    sync.Mutex
-	cache map[string]cacheEntry
+	mu      sync.Mutex
+	cache   map[string]cacheEntry
+	pending map[string]struct{}
 }
 
 func NewVerifier(source Source, ttl time.Duration) *Verifier {
 	if ttl <= 0 {
 		ttl = 5 * time.Minute
 	}
-	return &Verifier{source: source, ttl: ttl, cache: make(map[string]cacheEntry)}
+	return &Verifier{
+		source: source, ttl: ttl,
+		cache: make(map[string]cacheEntry), pending: make(map[string]struct{}),
+	}
 }
 
 func (v *Verifier) Verify(ctx context.Context, appID, streamName, txTime, txSecret string) error {
 	appID = strings.TrimSpace(appID)
 	streamName = strings.TrimSpace(streamName)
-	if appID == "" || streamName == "" || txTime == "" || txSecret == "" {
+	expiry, err := strconv.ParseUint(txTime, 16, 64)
+	if appID == "" || streamName == "" || strings.TrimSpace(txSecret) == "" ||
+		err != nil || expiry <= uint64(time.Now().Unix()) {
 		return ErrUnauthorized
 	}
-	credential, err := v.lookup(ctx, appID)
+	var credential *Credential
+	if source, ok := v.source.(StaticSource); ok {
+		credential, err = source.Lookup(ctx, appID)
+	} else {
+		credential, err = v.lookup(appID)
+	}
 	if err != nil {
 		return err
 	}
@@ -83,24 +100,48 @@ func (v *Verifier) Verify(ctx context.Context, appID, streamName, txTime, txSecr
 	return nil
 }
 
-func (v *Verifier) lookup(ctx context.Context, appID string) (*Credential, error) {
-	now := time.Now()
+func (v *Verifier) lookup(appID string) (*Credential, error) {
 	v.mu.Lock()
-	if entry, ok := v.cache[appID]; ok && now.Before(entry.expiresAt) {
-		v.mu.Unlock()
+	defer v.mu.Unlock()
+	if entry, ok := v.cache[appID]; ok && time.Now().Before(entry.expiresAt) {
 		return entry.credential, entry.err
 	}
-	v.mu.Unlock()
+	if _, pending := v.pending[appID]; !pending && len(v.pending) < maxConcurrentLookups {
+		v.pending[appID] = struct{}{}
+		go v.load(appID)
+	}
+	return nil, ErrUnavailable
+}
 
+func (v *Verifier) load(appID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
 	credential, err := v.source.Lookup(ctx, appID)
 	ttl := v.ttl
-	if err != nil {
+	if errors.Is(err, ErrUnauthorized) {
 		ttl = 30 * time.Second
+	} else if err != nil {
+		ttl = time.Second
 	}
+
 	v.mu.Lock()
-	v.cache[appID] = cacheEntry{credential: credential, err: err, expiresAt: now.Add(ttl)}
-	v.mu.Unlock()
-	return credential, err
+	defer v.mu.Unlock()
+	delete(v.pending, appID)
+	if len(v.cache) >= maxCacheEntries {
+		for key, entry := range v.cache {
+			if entry.err != nil || !time.Now().Before(entry.expiresAt) {
+				delete(v.cache, key)
+				break
+			}
+		}
+		if len(v.cache) >= maxCacheEntries {
+			for key := range v.cache {
+				delete(v.cache, key)
+				break
+			}
+		}
+	}
+	v.cache[appID] = cacheEntry{credential: credential, err: err, expiresAt: time.Now().Add(ttl)}
 }
 
 func parsePreviousSecrets(raw string) map[string]string {
