@@ -32,3 +32,10 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# ppstat build outputs
+bin/
+dist/
+ppstat
+ppstat.exe
+

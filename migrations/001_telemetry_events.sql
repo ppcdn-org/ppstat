@@ -1,0 +1,23 @@
+CREATE TABLE IF NOT EXISTS telemetry_events (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  event_id VARCHAR(64) NOT NULL,
+  event_type VARCHAR(64) NOT NULL,
+  schema_version INT NOT NULL DEFAULT 1,
+  app_id VARCHAR(128) NOT NULL,
+  stream_name VARCHAR(128) NOT NULL,
+  session_id VARCHAR(64) NOT NULL,
+  client_id VARCHAR(64) NOT NULL DEFAULT '',
+  path VARCHAR(16) NOT NULL DEFAULT '',
+  occurred_at DATETIME(3) NOT NULL,
+  received_at DATETIME(3) NOT NULL,
+  user_agent VARCHAR(255) NOT NULL DEFAULT '',
+  ip VARCHAR(45) NOT NULL DEFAULT '',
+  properties JSON NOT NULL,
+  created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (id),
+  UNIQUE KEY uk_telemetry_event_id (event_id),
+  KEY idx_telemetry_app_time (app_id, occurred_at),
+  KEY idx_telemetry_type_time (event_type, occurred_at),
+  KEY idx_telemetry_session (session_id),
+  KEY idx_telemetry_occurred (occurred_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
